@@ -1,0 +1,2772 @@
+--[[
+    RLUA Hub (v3.2.0 - WindUI AmberSunset Edition)
+    Fixed: UTF-8 encoding mojibake, workspace variable shadowing,
+           Arrest RestorePosition flag logic, clean WindUI integration,
+           and scoped theme gradient application.
+]]
+
+local VERSION = "3.2.0"
+local SAFE_MODE = false
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService      = game:GetService("HttpService")
+local Workspace        = game:GetService("Workspace")
+local CoreGui          = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    repeat task.wait(0.1) until Players.LocalPlayer
+    LocalPlayer = Players.LocalPlayer
+end
+
+repeat task.wait() until game:IsLoaded()
+
+local Camera = Workspace.CurrentCamera
+
+-- ============================================================================
+--  LOAD WINDUI & THEME
+-- ============================================================================
+local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+
+WindUI:AddTheme({
+    Name = "AmberSunset",
+    Accent = Color3.fromHex("#FFA500"),
+    Dialog = Color3.fromHex("#1A120A"),
+    Outline = Color3.fromHex("#FF8C00"),
+    Text = Color3.fromHex("#FFF8DC"),
+    Placeholder = Color3.fromHex("#DAA520"),
+    Background = Color3.fromHex("#140A05"),
+    Button = Color3.fromHex("#2D1E10"),
+    Icon = Color3.fromHex("#FF4500"),
+})
+
+local Window = WindUI:CreateWindow({
+    Title = "RLUA Hub",
+    Icon = "crown",
+    Author = "By RLUA Team",
+    Folder = "WindUI_RLUAHub",
+    Size = UDim2.fromOffset(560, 400),
+    Transparent = false,
+    Theme = "AmberSunset",
+    SideBarWidth = 140,
+    HasOutline = true,
+})
+
+local function Notify(title, text, duration)
+    pcall(function()
+        WindUI:Notify({
+            Title = tostring(title or "RLUA Hub"),
+            Content = tostring(text or ""),
+            Duration = duration or 3,
+        })
+    end)
+end
+
+-- ============================================================================
+--  GLOBAL STATE
+-- ============================================================================
+local Flags = {
+    -- ESP
+    ["ESP/Enabled"]               = true,
+    ["ESP/ShowUsername"]          = true,
+    ["ESP/TeamCheck"]             = false,
+    ["ESP/MaxDistance"]           = 5000,
+    ["ESP/ColorByRole"]           = true,
+    ["ESP/NametagOpacity"]        = 0,
+    ["ESP/HighlightEnabled"]      = true,
+    ["ESP/HighlightFillAlpha"]    = 0.75,
+    ["ESP/HighlightOutlineAlpha"] = 0.35,
+    ["ESP/HealthIndicator"]       = true,
+    ["ESP/ShowDistance"]          = true,
+    ["ESP/ShowEquipped"]          = true,
+    ["ESP/BoxEnabled"]            = false,
+    ["ESP/HealthBarEnabled"]      = true,
+    ["ESP/HealthBarVertical"]     = true,
+
+    -- Hitbox Expander
+    ["Hitbox/Enabled"]            = false,
+    ["Hitbox/Size"]               = 10,
+    ["Hitbox/Transparency"]       = 0.7,
+    ["Hitbox/AllParts"]           = false,
+    ["Hitbox/IncludeSelf"]        = false,
+    ["Hitbox/Visualizer"]         = true,
+
+    -- Noclip
+    ["Noclip/Enabled"]            = false,
+    ["Noclip/Radius"]             = 300,
+    ["Noclip/IncludeAnchored"]    = true,
+    ["Noclip/IncludeUnanchored"]  = false,
+
+    -- Aim
+    ["Aim/AimLock"]               = false,
+    ["Aim/TeamCheck"]             = false,
+    ["Aim/VisibilityCheck"]       = true,
+    ["Aim/AttractionStrength"]    = 200,
+    ["Aim/FOV/Radius"]            = 100,
+    ["Aim/FOV/ShowCircle"]        = true,
+    ["Aim/Dampening"]             = true,
+    ["Aim/Dampening/Threshold"]   = 5,
+    ["Aim/Dampening/Strength"]    = 5,
+    ["Aim/TargetGroups"] = {
+        Head = true, Torso = false, LeftArm = false,
+        RightArm = false, LeftLeg = false, RightLeg = false,
+    },
+
+    -- Auto-Give
+    ["AutoGive/Enabled"]          = true,
+
+    -- Arrest
+    ["Arrest/Enabled"]            = true,
+    ["Arrest/StickDistance"]      = 2.2,
+    ["Arrest/StickHeight"]        = 0.0,
+    ["Arrest/StickDuration"]      = 5.0,
+    ["Arrest/ToolName"]           = "Handcuffs",
+    ["Arrest/RestorePosition"]    = true,
+
+    -- Humanoid (captured on spawn)
+    ["Humanoid/WalkSpeed"]        = nil,
+    ["Humanoid/JumpPower"]        = nil,
+    ["Humanoid/JumpHeight"]       = nil,
+    ["Humanoid/HipHeight"]        = nil,
+    ["Humanoid/MaxHealth"]        = nil,
+
+    ["Humanoid/WalkSpeed/Locked"]  = false,
+    ["Humanoid/JumpPower/Locked"]  = false,
+    ["Humanoid/JumpHeight/Locked"] = false,
+    ["Humanoid/HipHeight/Locked"]  = false,
+    ["Humanoid/MaxHealth/Locked"]  = false,
+}
+
+local ACCENT_COLOR = Color3.fromHex("#FFA500")
+
+local ROLE_COLORS = {
+    Guard    = Color3.fromRGB(70, 150, 255),
+    Inmate   = Color3.fromRGB(255, 150, 60),
+    Criminal = Color3.fromRGB(230, 60, 60),
+    Neutral  = Color3.fromRGB(200, 200, 210),
+    Unknown  = Color3.fromRGB(180, 180, 190),
+}
+
+-- ============================================================================
+--  SAVED LOCATIONS
+-- ============================================================================
+local SavedLocations = {}
+
+local function SaveLocationsToDisk()
+    if not writefile then return end
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(SavedLocations)
+    end)
+    if ok and encoded then
+        pcall(function() writefile("RLUAHub_Locations.json", encoded) end)
+    end
+end
+
+local function LoadLocationsFromDisk()
+    if not (isfile and readfile) then return end
+    pcall(function()
+        if isfile("RLUAHub_Locations.json") then
+            local raw = readfile("RLUAHub_Locations.json")
+            local decoded = HttpService:JSONDecode(raw)
+            if type(decoded) == "table" then
+                SavedLocations = decoded
+            end
+        end
+    end)
+end
+
+LoadLocationsFromDisk()
+
+-- ============================================================================
+--  UTILITY & ROLE DETECTION
+-- ============================================================================
+local function SafeSet(obj, prop, val)
+    if not obj then return false end
+    local ok = pcall(function()
+        if obj[prop] ~= val then obj[prop] = val end
+    end)
+    return ok
+end
+
+local function SafeDestroy(obj)
+    if obj then pcall(function() obj:Destroy() end) end
+end
+
+local function DetectRole(player)
+    if not player or not player.Parent then return "Unknown" end
+    local team = player.Team
+    if team then
+        local name = string.lower(team.Name)
+        if name:find("guard") or name:find("police") or name:find("cop") or name:find("officer") then
+            return "Guard"
+        elseif name:find("inmate") or name:find("prisoner") then
+            return "Inmate"
+        elseif name:find("criminal") or name:find("escapee") or name:find("wanted") then
+            return "Criminal"
+        elseif name:find("neutral") or name:find("civilian") then
+            return "Neutral"
+        end
+
+        local ok, color = pcall(function() return team.TeamColor.Color end)
+        if ok and color then
+            local r, g, b = color.R, color.G, color.B
+            if b > 0.6 and r < 0.4 and g < 0.6 then
+                return "Guard"
+            elseif r > 0.7 and g > 0.4 and g < 0.8 and b < 0.4 then
+                return "Inmate"
+            elseif r > 0.7 and g < 0.4 and b < 0.4 then
+                return "Criminal"
+            elseif r > 0.6 and g > 0.6 and b > 0.6 then
+                return "Neutral"
+            end
+        end
+    end
+    return "Unknown"
+end
+
+local function IsLocalGuard()
+    return DetectRole(LocalPlayer) == "Guard"
+end
+
+local function GetHealth(player)
+    if not player then return 0, 100 end
+    local char = player.Character
+    if not char then return 0, 100 end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        return hum.Health, hum.MaxHealth
+    end
+    return 0, 100
+end
+
+local function GetHealthColor(health, maxHealth)
+    if not maxHealth or maxHealth <= 0 then return Color3.fromRGB(255, 255, 255) end
+    local percent = math.clamp(health / maxHealth, 0, 1)
+    if percent >= 0.75 then
+        return Color3.fromRGB(70, 220, 100)
+    elseif percent >= 0.50 then
+        return Color3.fromRGB(180, 220, 70)
+    elseif percent >= 0.25 then
+        return Color3.fromRGB(255, 180, 50)
+    else
+        return Color3.fromRGB(230, 60, 60)
+    end
+end
+
+-- ============================================================================
+--  PLAYER & CHARACTER CACHE
+-- ============================================================================
+local cachedPlayersList = Players:GetPlayers()
+local function GetPlayersCache() return cachedPlayersList end
+local function UpdatePlayerCache() cachedPlayersList = Players:GetPlayers() end
+
+local CharCache = {}
+
+local function GetCharacter(player)
+    if not player then return nil end
+
+    local cache = CharCache[player]
+    if cache then
+        local char = cache.Char
+        local root = cache.Root
+        if char and char.Parent and char == player.Character and root and root.Parent then
+            if cache.Humanoid then
+                if cache.Humanoid.Health > 0 then return char, root end
+                return nil
+            end
+            return char, root
+        else
+            cache.Char = nil
+            cache.Root = nil
+            cache.Humanoid = nil
+        end
+    end
+
+    local character = player.Character
+    if not character or not character.Parent then return nil end
+
+    local rootPart = character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart
+    if not rootPart then return nil end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health <= 0 then return nil end
+
+    if not cache then
+        cache = {}
+        CharCache[player] = cache
+    end
+    cache.Char = character
+    cache.Root = rootPart
+    cache.Humanoid = humanoid
+    cache.Head = character:FindFirstChild("Head")
+
+    return character, rootPart
+end
+
+local function GetMyRoot()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+end
+
+-- ============================================================================
+--  HUMANOID STATE
+-- ============================================================================
+local HumanoidState = { Original = {}, Captured = false }
+
+local HUMANOID_PROPERTY_MAP = {
+    ["Humanoid/WalkSpeed"]  = "WalkSpeed",
+    ["Humanoid/JumpPower"]  = "JumpPower",
+    ["Humanoid/JumpHeight"] = "JumpHeight",
+    ["Humanoid/HipHeight"]  = "HipHeight",
+    ["Humanoid/MaxHealth"]  = "MaxHealth",
+}
+
+local function CaptureHumanoidSettings()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    HumanoidState.Original = {}
+    for flagKey, prop in pairs(HUMANOID_PROPERTY_MAP) do
+        local ok, val = pcall(function() return hum[prop] end)
+        if ok and val ~= nil then
+            HumanoidState.Original[flagKey] = val
+            local isLocked = Flags[flagKey .. "/Locked"] == true
+            if not isLocked and Flags[flagKey] == nil then
+                Flags[flagKey] = val
+            end
+        end
+    end
+    HumanoidState.Captured = true
+end
+
+local function ApplySavedHumanoidSettings()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    for flagKey, prop in pairs(HUMANOID_PROPERTY_MAP) do
+        local val = Flags[flagKey]
+        local isLocked = Flags[flagKey .. "/Locked"] == true
+        local origVal = HumanoidState.Original[flagKey]
+
+        if isLocked or (val ~= nil and origVal ~= nil and val ~= origVal) then
+            pcall(function()
+                if hum[prop] ~= val then hum[prop] = val end
+            end)
+        end
+    end
+end
+
+local function ApplyHumanoidSettings()
+    if not HumanoidState.Captured then return end
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    for flagKey, prop in pairs(HUMANOID_PROPERTY_MAP) do
+        if Flags[flagKey .. "/Locked"] == true then
+            local val = Flags[flagKey]
+            if val ~= nil then
+                pcall(function()
+                    if hum[prop] ~= val then hum[prop] = val end
+                end)
+            end
+        end
+    end
+end
+
+-- ============================================================================
+--  AIM SYSTEM
+-- ============================================================================
+local TARGET_GROUPS = {
+    Head     = {"Head"},
+    Torso    = {"Torso", "UpperTorso", "LowerTorso", "HumanoidRootPart"},
+    LeftArm  = {"Left Arm", "LeftUpperArm", "LeftLowerArm", "LeftHand"},
+    RightArm = {"Right Arm", "RightUpperArm", "RightLowerArm", "RightHand"},
+    LeftLeg  = {"Left Leg", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot"},
+    RightLeg = {"Right Leg", "RightUpperLeg", "RightLowerLeg", "RightFoot"},
+}
+
+local ALL_BODY_PARTS = {}
+for _, group in pairs(TARGET_GROUPS) do
+    for _, part in ipairs(group) do
+        table.insert(ALL_BODY_PARTS, part)
+    end
+end
+
+local AimState = {
+    LastAimTarget = nil,
+    LastMouseMode = nil,
+    LastOriginX   = nil,
+    LastOriginY   = nil,
+}
+
+local function ClearAimLockState(resetMouseMode)
+    AimState.LastAimTarget = nil
+    AimState.LastOriginX = nil
+    AimState.LastOriginY = nil
+    if resetMouseMode then
+        AimState.LastMouseMode = nil
+    end
+end
+
+local SharedRaycastParams = RaycastParams.new()
+SharedRaycastParams.IgnoreWater = true
+SharedRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function Raycast(Origin, Direction, Filter)
+    SharedRaycastParams.FilterDescendantsInstances = Filter
+    return Workspace:Raycast(Origin, Direction, SharedRaycastParams)
+end
+
+local OcclusionFilter = {nil, nil}
+
+local function ObjectOccluded(Enabled, Origin, Position, Object)
+    if not Enabled then return false end
+    if typeof(Position) ~= "Vector3" then return false end
+    OcclusionFilter[1] = LocalPlayer.Character
+    OcclusionFilter[2] = Object
+    local hit = Raycast(Origin, Position - Origin, OcclusionFilter)
+    if hit and hit.Instance and not hit.Instance:IsDescendantOf(Object) then
+        return true
+    end
+    return false
+end
+
+local ViewportCache = {}
+local ViewportPool = {}
+local MAX_VIEWPORT_POOL = 64
+local _vp_floor = math.floor
+
+RunService.RenderStepped:Connect(function()
+    local recycled = 0
+    for _, entry in pairs(ViewportCache) do
+        if recycled < MAX_VIEWPORT_POOL then
+            ViewportPool[#ViewportPool + 1] = entry
+            recycled = recycled + 1
+        end
+    end
+    table.clear(ViewportCache)
+end)
+
+local function GetViewportPoint(worldPos)
+    if not Camera then Camera = Workspace.CurrentCamera end
+    local kx = _vp_floor(worldPos.X * 4)
+    local ky = _vp_floor(worldPos.Y * 4)
+    local kz = _vp_floor(worldPos.Z * 4)
+    local key = kx .. "|" .. ky .. "|" .. kz
+    local entry = ViewportCache[key]
+    if entry then return entry[1], entry[2] end
+
+    local screenPos, onScreen = Camera:WorldToViewportPoint(worldPos)
+    entry = table.remove(ViewportPool) or {}
+    entry[1], entry[2] = screenPos, onScreen
+    ViewportCache[key] = entry
+    return screenPos, onScreen
+end
+
+local function GetCrosshairViewportPosition(mouseBehavior)
+    if not Camera then Camera = Workspace.CurrentCamera end
+    if not Camera then return nil, nil, false end
+
+    local viewportSize = Camera.ViewportSize
+    if mouseBehavior == Enum.MouseBehavior.LockCenter then
+        return viewportSize.X * 0.5, viewportSize.Y * 0.5, true
+    end
+
+    local mouseLoc = UserInputService:GetMouseLocation()
+    local crosshairX, crosshairY = mouseLoc.X, mouseLoc.Y
+    if crosshairX ~= crosshairX or crosshairY ~= crosshairY then
+        return nil, nil, false
+    end
+    if crosshairX < 0 or crosshairY < 0 or crosshairX > viewportSize.X or crosshairY > viewportSize.Y then
+        return nil, nil, false
+    end
+    return crosshairX, crosshairY, true
+end
+
+local CandidateList = {}
+local CandidateCount = 0
+local MAX_CANDIDATES = 15
+local ClosestResult = {nil, nil, nil, 0, 0, nil}
+
+local function CandidateSortFn(a, b)
+    return a.mag < b.mag
+end
+
+local function BoundedInsertionSort(array, count, compare)
+    for i = 2, count do
+        local key = array[i]
+        local j = i - 1
+        while j > 0 and compare(key, array[j]) do
+            array[j + 1] = array[j]
+            j = j - 1
+        end
+        array[j + 1] = key
+    end
+end
+
+local _hoistedCheckParts = {}
+local _lastTargetGroupsHash = nil
+
+local function RebuildCheckParts()
+    table.clear(_hoistedCheckParts)
+    local anySelected = false
+    for category, enabled in pairs(Flags["Aim/TargetGroups"]) do
+        if enabled then
+            anySelected = true
+            for _, partName in ipairs(TARGET_GROUPS[category]) do
+                table.insert(_hoistedCheckParts, partName)
+            end
+        end
+    end
+    if not anySelected then
+        for _, partName in ipairs(ALL_BODY_PARTS) do
+            table.insert(_hoistedCheckParts, partName)
+        end
+    end
+end
+
+local function GetClosest(Enabled, TeamCheck, VisibilityCheck, FieldOfView, StickyTarget)
+    if not Enabled then return nil end
+    if not Camera then Camera = Workspace.CurrentCamera end
+    if not Camera then return nil end
+
+    local CameraPosition = Camera.CFrame.Position
+    local mouseBehavior = UserInputService.MouseBehavior
+    local crosshairX, crosshairY, crosshairValid = GetCrosshairViewportPosition(mouseBehavior)
+    if not crosshairValid then return nil end
+
+    CandidateCount = 0
+    local players = GetPlayersCache()
+    local lookVector = Camera.CFrame.LookVector
+    local maxCandsLimit = MAX_CANDIDATES * 3
+
+    local currentHash =
+        (Flags["Aim/TargetGroups"].Head and 1 or 0) +
+        (Flags["Aim/TargetGroups"].Torso and 2 or 0) +
+        (Flags["Aim/TargetGroups"].LeftArm and 4 or 0) +
+        (Flags["Aim/TargetGroups"].RightArm and 8 or 0) +
+        (Flags["Aim/TargetGroups"].LeftLeg and 16 or 0) +
+        (Flags["Aim/TargetGroups"].RightLeg and 32 or 0)
+    if currentHash ~= _lastTargetGroupsHash then
+        RebuildCheckParts()
+        _lastTargetGroupsHash = currentHash
+    end
+    local checkParts = _hoistedCheckParts
+
+    for _, Player in ipairs(players) do
+        if Player == LocalPlayer then continue end
+
+        local Character, RootPart = GetCharacter(Player)
+        if not Character or not RootPart then continue end
+
+        if TeamCheck then
+            local lpTeam, pTeam = LocalPlayer.Team, Player.Team
+            if lpTeam and pTeam and lpTeam == pTeam then continue end
+        end
+
+        local relPos = RootPart.Position - CameraPosition
+        if lookVector:Dot(relPos) < 0 then continue end
+
+        for _, PartName in ipairs(checkParts) do
+            local cache = CharCache[Player]
+            local BodyPart = (cache and cache[PartName]) or Character:FindFirstChild(PartName)
+            if not BodyPart then continue end
+
+            local ActualPosition = BodyPart.Position
+            local ScreenPosition, OnScreen = GetViewportPoint(ActualPosition)
+            if OnScreen then
+                local screenX, screenY = ScreenPosition.X, ScreenPosition.Y
+                local dx, dy = screenX - crosshairX, screenY - crosshairY
+                local Magnitude = math.sqrt(dx * dx + dy * dy)
+
+                if Magnitude < FieldOfView and CandidateCount < maxCandsLimit then
+                    CandidateCount = CandidateCount + 1
+                    local entry = CandidateList[CandidateCount]
+                    if not entry then
+                        entry = {}
+                        CandidateList[CandidateCount] = entry
+                    end
+                    entry.mag = Magnitude
+                    entry.ply = Player
+                    entry.char = Character
+                    entry.part = BodyPart
+                    entry.sx = screenX
+                    entry.sy = screenY
+                    entry.pos = ActualPosition
+                    entry.realPos = ActualPosition
+                end
+            end
+        end
+    end
+
+    if CandidateCount == 0 then return nil end
+    if CandidateCount > 1 then
+        BoundedInsertionSort(CandidateList, CandidateCount, CandidateSortFn)
+    end
+
+    if StickyTarget then
+        for i = 1, CandidateCount do
+            local entry = CandidateList[i]
+            if entry.ply == StickyTarget then
+                if not ObjectOccluded(VisibilityCheck, CameraPosition, entry.realPos, entry.char) then
+                    ClosestResult[1] = entry.ply
+                    ClosestResult[2] = entry.char
+                    ClosestResult[3] = entry.part
+                    ClosestResult[4] = entry.sx
+                    ClosestResult[5] = entry.sy
+                    ClosestResult[6] = entry.pos
+                    return ClosestResult
+                end
+                break
+            end
+        end
+    end
+
+    local limit = math.min(CandidateCount, MAX_CANDIDATES)
+    for i = 1, limit do
+        local entry = CandidateList[i]
+        if entry and not ObjectOccluded(VisibilityCheck, CameraPosition, entry.realPos, entry.char) then
+            ClosestResult[1] = entry.ply
+            ClosestResult[2] = entry.char
+            ClosestResult[3] = entry.part
+            ClosestResult[4] = entry.sx
+            ClosestResult[5] = entry.sy
+            ClosestResult[6] = entry.pos
+            return ClosestResult
+        end
+    end
+
+    return nil
+end
+
+local function AimAt(Hitbox)
+    if not Hitbox then
+        ClearAimLockState(false)
+        return
+    end
+    if not mousemoverel then return end
+
+    local targetPart = Hitbox[3]
+    if not targetPart or not targetPart.Parent then
+        ClearAimLockState(false)
+        return
+    end
+
+    local currentMode = UserInputService.MouseBehavior
+    if currentMode ~= AimState.LastMouseMode then
+        AimState.LastMouseMode = currentMode
+        AimState.LastOriginX = nil
+        AimState.LastOriginY = nil
+    end
+
+    local currentTarget = Hitbox[1]
+    if currentTarget ~= AimState.LastAimTarget then
+        AimState.LastAimTarget = currentTarget
+        AimState.LastOriginX = nil
+        AimState.LastOriginY = nil
+    end
+
+    local targetPos = targetPart.Position
+    local cameraPos = Camera.CFrame.Position
+    if (targetPos - cameraPos).Magnitude < 1 then return end
+
+    local ScreenPosition, OnScreen = GetViewportPoint(targetPos)
+    if not OnScreen or ScreenPosition.Z <= 0 then return end
+
+    local viewportSize = Camera.ViewportSize
+    local originX, originY, originValid = GetCrosshairViewportPosition(currentMode)
+    if not originValid then return end
+
+    AimState.LastOriginX = originX
+    AimState.LastOriginY = originY
+
+    local dx, dy = ScreenPosition.X - originX, ScreenPosition.Y - originY
+    local mag = math.sqrt(dx * dx + dy * dy)
+    if mag > Flags["Aim/FOV/Radius"] then return end
+
+    local attractionMultiplier = Flags["Aim/AttractionStrength"] / 100
+    if Flags["Aim/Dampening"] then
+        local lockThreshold = Flags["Aim/Dampening/Threshold"]
+        if lockThreshold > 0 and mag < lockThreshold then
+            local dampening = math.max(Flags["Aim/Dampening/Strength"] / 100, mag / lockThreshold)
+            attractionMultiplier = attractionMultiplier * dampening
+        end
+    end
+
+    local BASE_PULL = 0.2
+    local deltaX = dx * BASE_PULL * attractionMultiplier
+    local deltaY = dy * BASE_PULL * attractionMultiplier
+    if deltaX ~= deltaX or deltaY ~= deltaY then return end
+
+    local maxClampX = viewportSize.X * 0.5
+    local maxClampY = viewportSize.Y * 0.5
+    deltaX = math.clamp(deltaX, -maxClampX, maxClampX)
+    deltaY = math.clamp(deltaY, -maxClampY, maxClampY)
+
+    mousemoverel(math.floor(deltaX + 0.5), math.floor(deltaY + 0.5))
+end
+
+local CachedTarget = nil
+local CachedTargetTime = 0
+local TARGET_CACHE_DURATION = 0.016
+
+local function GetCachedTarget()
+    local now = os.clock()
+    if CachedTarget and (now - CachedTargetTime) < TARGET_CACHE_DURATION then
+        return CachedTarget
+    end
+    CachedTarget = GetClosest(
+        true,
+        Flags["Aim/TeamCheck"],
+        Flags["Aim/VisibilityCheck"],
+        Flags["Aim/FOV/Radius"],
+        AimState.LastAimTarget
+    )
+    CachedTargetTime = now
+    return CachedTarget
+end
+
+local FovCircleGui = nil
+local FovCircleFrame = nil
+
+local function EnsureFovCircleGui()
+    if FovCircleGui and FovCircleGui.Parent then return FovCircleGui end
+    local parent = gethui and gethui() or CoreGui
+    FovCircleGui = Instance.new("ScreenGui")
+    FovCircleGui.Name = "RLUAHub_FOV"
+    FovCircleGui.DisplayOrder = 5000
+    FovCircleGui.IgnoreGuiInset = true
+    FovCircleGui.ResetOnSpawn = false
+    FovCircleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    pcall(function() FovCircleGui.Parent = parent end)
+    if not FovCircleGui.Parent then FovCircleGui.Parent = CoreGui end
+    return FovCircleGui
+end
+
+local function UpdateFOVCircle()
+    local showCircle = Flags["Aim/AimLock"] and Flags["Aim/FOV/ShowCircle"]
+    if not showCircle then
+        if FovCircleFrame then FovCircleFrame.Visible = false end
+        return
+    end
+
+    local gui = EnsureFovCircleGui()
+    if not FovCircleFrame or FovCircleFrame.Parent ~= gui then
+        if FovCircleFrame then SafeDestroy(FovCircleFrame) end
+
+        FovCircleFrame = Instance.new("Frame")
+        FovCircleFrame.Name = "FOVCircle"
+        FovCircleFrame.BackgroundTransparency = 1
+        FovCircleFrame.BorderSizePixel = 0
+        FovCircleFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+        FovCircleFrame.ZIndex = 1
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = FovCircleFrame
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Name = "Stroke"
+        stroke.Thickness = 1.5
+        stroke.Color = ACCENT_COLOR
+        stroke.Transparency = 0.2
+        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        stroke.Parent = FovCircleFrame
+
+        FovCircleFrame.Parent = gui
+    end
+
+    local crosshairX, crosshairY, crosshairValid = GetCrosshairViewportPosition(UserInputService.MouseBehavior)
+    if crosshairValid then
+        local diameter = (Flags["Aim/FOV/Radius"] or 100) * 2
+        FovCircleFrame.Size = UDim2.fromOffset(diameter, diameter)
+        FovCircleFrame.Position = UDim2.fromOffset(crosshairX, crosshairY)
+        FovCircleFrame.Visible = true
+    else
+        FovCircleFrame.Visible = false
+    end
+end
+
+local function UpdateAim()
+    pcall(UpdateFOVCircle)
+    if SAFE_MODE then return end
+
+    if not Flags["Aim/AimLock"] then
+        ClearAimLockState(false)
+        return
+    end
+
+    local target = GetCachedTarget()
+    if target then
+        AimAt(target)
+    else
+        ClearAimLockState(false)
+    end
+end
+
+-- ============================================================================
+--  ESP SYSTEM (3D Billboard + Highlight)
+-- ============================================================================
+local ESP = { Objects = {}, Folder = nil }
+
+local function EnsureESPFolder()
+    if ESP.Folder and ESP.Folder.Parent then return ESP.Folder end
+    local parent = gethui and gethui() or CoreGui
+    ESP.Folder = Instance.new("Folder")
+    ESP.Folder.Name = "RLUAHub_ESP"
+    pcall(function() ESP.Folder.Parent = parent end)
+    if not ESP.Folder.Parent then ESP.Folder.Parent = CoreGui end
+    return ESP.Folder
+end
+
+local function CreateNametag(player)
+    local folder = EnsureESPFolder()
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "PV_" .. player.Name
+    billboard.Adornee = nil
+    billboard.AlwaysOnTop = true
+    billboard.Size = UDim2.new(0, 200, 0, 90)
+    billboard.StudsOffset = Vector3.new(0, 3.2, 0)
+    billboard.MaxDistance = Flags["ESP/MaxDistance"]
+    billboard.Enabled = false
+    billboard.Parent = folder
+
+    local layout = Instance.new("UIListLayout")
+    layout.FillDirection = Enum.FillDirection.Vertical
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    layout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Padding = UDim.new(0, 1)
+    layout.Parent = billboard
+
+    local label = Instance.new("TextLabel")
+    label.Name = "NameLabel"
+    label.Size = UDim2.new(1, 0, 0, 18)
+    label.BackgroundTransparency = 1
+    label.Text = player.Name
+    label.TextColor3 = ROLE_COLORS.Unknown
+    label.TextStrokeTransparency = 0
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.TextSize = 14
+    label.Font = Enum.Font.GothamBold
+    label.TextTransparency = Flags["ESP/NametagOpacity"]
+    label.LayoutOrder = 1
+    label.Parent = billboard
+
+    local healthNum = Instance.new("TextLabel")
+    healthNum.Name = "HealthNum"
+    healthNum.Size = UDim2.new(1, 0, 0, 16)
+    healthNum.BackgroundTransparency = 1
+    healthNum.Text = "100 / 100"
+    healthNum.TextColor3 = Color3.fromRGB(255, 255, 255)
+    healthNum.TextStrokeTransparency = 0
+    healthNum.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    healthNum.TextSize = 13
+    healthNum.Font = Enum.Font.GothamBold
+    healthNum.TextTransparency = Flags["ESP/NametagOpacity"]
+    healthNum.LayoutOrder = 2
+    healthNum.Visible = Flags["ESP/HealthIndicator"]
+    healthNum.Parent = billboard
+
+    local healthBarBG = Instance.new("Frame")
+    healthBarBG.Name = "HealthBarBG"
+    healthBarBG.Size = UDim2.new(0.7, 0, 0, 5)
+    healthBarBG.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+    healthBarBG.BorderSizePixel = 0
+    healthBarBG.LayoutOrder = 3
+    healthBarBG.Visible = Flags["ESP/HealthIndicator"]
+    healthBarBG.Parent = billboard
+    local hbCorner = Instance.new("UICorner")
+    hbCorner.CornerRadius = UDim.new(1, 0)
+    hbCorner.Parent = healthBarBG
+
+    local healthBarFill = Instance.new("Frame")
+    healthBarFill.Name = "HealthBarFill"
+    healthBarFill.Size = UDim2.fromScale(1, 1)
+    healthBarFill.BackgroundColor3 = Color3.fromRGB(70, 220, 100)
+    healthBarFill.BorderSizePixel = 0
+    healthBarFill.Parent = healthBarBG
+    local hbfCorner = Instance.new("UICorner")
+    hbfCorner.CornerRadius = UDim.new(1, 0)
+    hbfCorner.Parent = healthBarFill
+
+    local distanceLabel = Instance.new("TextLabel")
+    distanceLabel.Name = "DistanceLabel"
+    distanceLabel.Size = UDim2.new(1, 0, 0, 16)
+    distanceLabel.BackgroundTransparency = 1
+    distanceLabel.Text = "0 studs"
+    distanceLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    distanceLabel.TextStrokeTransparency = 0
+    distanceLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    distanceLabel.TextSize = 12
+    distanceLabel.Font = Enum.Font.GothamMedium
+    distanceLabel.TextTransparency = Flags["ESP/NametagOpacity"]
+    distanceLabel.LayoutOrder = 4
+    distanceLabel.Visible = Flags["ESP/ShowDistance"]
+    distanceLabel.Parent = billboard
+
+    local equippedLabel = Instance.new("TextLabel")
+    equippedLabel.Name = "EquippedLabel"
+    equippedLabel.Size = UDim2.new(1, 0, 0, 16)
+    equippedLabel.BackgroundTransparency = 1
+    equippedLabel.Text = "[Unarmed]"
+    equippedLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    equippedLabel.TextStrokeTransparency = 0
+    equippedLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    equippedLabel.TextSize = 12
+    equippedLabel.Font = Enum.Font.GothamMedium
+    equippedLabel.TextTransparency = Flags["ESP/NametagOpacity"]
+    equippedLabel.LayoutOrder = 5
+    equippedLabel.Visible = Flags["ESP/ShowEquipped"]
+    equippedLabel.Parent = billboard
+
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "PV_HL_" .. player.Name
+    highlight.Adornee = nil
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.FillColor = ROLE_COLORS.Unknown
+    highlight.FillTransparency = Flags["ESP/HighlightFillAlpha"]
+    highlight.OutlineColor = ROLE_COLORS.Unknown
+    highlight.OutlineTransparency = Flags["ESP/HighlightOutlineAlpha"]
+    highlight.Enabled = false
+    highlight.Parent = folder
+
+    ESP.Objects[player] = {
+        Nametag       = billboard,
+        Label         = label,
+        HealthNum     = healthNum,
+        HealthBarBG   = healthBarBG,
+        HealthBarFill = healthBarFill,
+        DistanceLabel = distanceLabel,
+        EquippedLabel = equippedLabel,
+        Highlight     = highlight,
+        LastName      = player.Name,
+        LastRole      = nil,
+        LastHealth    = -1,
+        LastMaxHealth = -1,
+        LastDistance  = -1,
+        LastEquipped  = "",
+    }
+end
+
+local function RemoveNametag(player)
+    local data = ESP.Objects[player]
+    if not data then return end
+    SafeDestroy(data.Nametag)
+    if data.Highlight then SafeDestroy(data.Highlight) end
+    ESP.Objects[player] = nil
+end
+
+local function UpdateNametag(player)
+    local data = ESP.Objects[player]
+    if not data then return end
+
+    local shouldShow = Flags["ESP/Enabled"]
+    if shouldShow and Flags["ESP/TeamCheck"] then
+        if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then
+            shouldShow = false
+        end
+    end
+    if shouldShow and player == LocalPlayer then shouldShow = false end
+
+    local char = player.Character
+    local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+    local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+    if not root or not humanoid or humanoid.Health <= 0 then shouldShow = false end
+
+    local dist = 0
+    if shouldShow then
+        local myRoot = GetMyRoot()
+        if myRoot then
+            dist = (root.Position - myRoot.Position).Magnitude
+            if dist > Flags["ESP/MaxDistance"] then shouldShow = false end
+        end
+    end
+
+    if not shouldShow then
+        SafeSet(data.Nametag, "Enabled", false)
+        if data.Highlight then SafeSet(data.Highlight, "Enabled", false) end
+        return
+    end
+
+    if data.Nametag.Adornee ~= root then data.Nametag.Adornee = root end
+    SafeSet(data.Nametag, "Enabled", true)
+    SafeSet(data.Nametag, "MaxDistance", Flags["ESP/MaxDistance"])
+
+    if data.Highlight then
+        if data.Highlight.Adornee ~= char then data.Highlight.Adornee = char end
+        SafeSet(data.Highlight, "Enabled", Flags["ESP/HighlightEnabled"])
+    end
+
+    if Flags["ESP/ShowUsername"] then
+        if data.LastName ~= player.Name then
+            data.LastName = player.Name
+            SafeSet(data.Label, "Text", player.Name)
+        end
+        SafeSet(data.Label, "Visible", true)
+    else
+        SafeSet(data.Label, "Visible", false)
+    end
+
+    local health, maxHealth = GetHealth(player)
+    if data.HealthNum then
+        SafeSet(data.HealthNum, "Visible", Flags["ESP/HealthIndicator"])
+        if data.LastHealth ~= math.floor(health) or data.LastMaxHealth ~= math.floor(maxHealth) then
+            data.LastHealth = math.floor(health)
+            data.LastMaxHealth = math.floor(maxHealth)
+            SafeSet(data.HealthNum, "Text", string.format("%d / %d", math.floor(health), math.floor(maxHealth)))
+            local hpColor = GetHealthColor(health, maxHealth)
+            SafeSet(data.HealthNum, "TextColor3", hpColor)
+            if data.HealthBarFill then
+                local pct = math.clamp(health / math.max(maxHealth, 1), 0, 1)
+                SafeSet(data.HealthBarFill, "Size", UDim2.fromScale(pct, 1))
+                SafeSet(data.HealthBarFill, "BackgroundColor3", hpColor)
+            end
+        end
+    end
+    if data.HealthBarBG then
+        SafeSet(data.HealthBarBG, "Visible", Flags["ESP/HealthIndicator"])
+    end
+
+    if data.DistanceLabel then
+        SafeSet(data.DistanceLabel, "Visible", Flags["ESP/ShowDistance"])
+        local distRounded = math.floor(dist)
+        if math.abs(data.LastDistance - distRounded) >= 1 then
+            data.LastDistance = distRounded
+            SafeSet(data.DistanceLabel, "Text", string.format("%d studs", distRounded))
+        end
+    end
+
+    if data.EquippedLabel then
+        SafeSet(data.EquippedLabel, "Visible", Flags["ESP/ShowEquipped"])
+        local tool = char:FindFirstChildOfClass("Tool")
+        local equippedStr = "[" .. (tool and tool.Name or "Unarmed") .. "]"
+        if data.LastEquipped ~= equippedStr then
+            data.LastEquipped = equippedStr
+            SafeSet(data.EquippedLabel, "Text", equippedStr)
+        end
+    end
+
+    local role = Flags["ESP/ColorByRole"] and DetectRole(player) or nil
+    if role then
+        if data.LastRole ~= role then
+            data.LastRole = role
+            local color = ROLE_COLORS[role] or ROLE_COLORS.Unknown
+            SafeSet(data.Label, "TextColor3", color)
+            if data.Highlight then
+                SafeSet(data.Highlight, "FillColor", color)
+                SafeSet(data.Highlight, "OutlineColor", color)
+            end
+        end
+    else
+        if data.LastRole ~= "plain" then
+            data.LastRole = "plain"
+            SafeSet(data.Label, "TextColor3", ROLE_COLORS.Neutral)
+            if data.Highlight then
+                SafeSet(data.Highlight, "FillColor", ROLE_COLORS.Neutral)
+                SafeSet(data.Highlight, "OutlineColor", ROLE_COLORS.Neutral)
+            end
+        end
+    end
+
+    local op = Flags["ESP/NametagOpacity"]
+    SafeSet(data.Label, "TextTransparency", op)
+    if data.HealthNum then SafeSet(data.HealthNum, "TextTransparency", op) end
+    if data.DistanceLabel then SafeSet(data.DistanceLabel, "TextTransparency", op) end
+    if data.EquippedLabel then SafeSet(data.EquippedLabel, "TextTransparency", op) end
+    if data.HealthBarBG then SafeSet(data.HealthBarBG, "BackgroundTransparency", op) end
+    if data.HealthBarFill then SafeSet(data.HealthBarFill, "BackgroundTransparency", op) end
+end
+
+local function RefreshESP()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then
+            if not ESP.Objects[p] then CreateNametag(p) end
+            UpdateNametag(p)
+        end
+    end
+    for p, _ in pairs(ESP.Objects) do
+        if not p.Parent then RemoveNametag(p) end
+    end
+end
+
+-- ============================================================================
+--  2D BOX ESP + HEALTH BARS
+-- ============================================================================
+local ESP2D = { Objects = {}, Gui = nil }
+
+local function EnsureESP2DGui()
+    if ESP2D.Gui and ESP2D.Gui.Parent then return ESP2D.Gui end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "RLUAHub_ESP2D"
+    gui.IgnoreGuiInset = true
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 998
+    local parent = gethui and gethui() or CoreGui
+    local ok = pcall(function() gui.Parent = parent end)
+    if not ok or not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+    ESP2D.Gui = gui
+    return gui
+end
+
+local function CreateESP2D(player)
+    local gui = EnsureESP2DGui()
+    local root = Instance.new("Frame")
+    root.Name = "P_" .. player.UserId
+    root.BackgroundTransparency = 1
+    root.BorderSizePixel = 0
+    root.Visible = false
+    root.Parent = gui
+
+    local box = Instance.new("Frame")
+    box.Name = "Box"
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.Size = UDim2.fromScale(1, 1)
+    box.Parent = root
+    local boxStroke = Instance.new("UIStroke")
+    boxStroke.Thickness = 1.5
+    boxStroke.Color = ROLE_COLORS.Unknown
+    boxStroke.Transparency = 0.04
+    boxStroke.Parent = box
+
+    local healthBG = Instance.new("Frame")
+    healthBG.Name = "HealthBG"
+    healthBG.BackgroundColor3 = Color3.fromRGB(12, 15, 19)
+    healthBG.BackgroundTransparency = 0.12
+    healthBG.BorderSizePixel = 0
+    healthBG.Visible = false
+    healthBG.Parent = gui
+
+    local healthFill = Instance.new("Frame")
+    healthFill.Name = "HealthFill"
+    healthFill.BackgroundColor3 = Color3.fromRGB(80, 230, 130)
+    healthFill.BorderSizePixel = 0
+    healthFill.Parent = healthBG
+
+    ESP2D.Objects[player] = { Root = root, Box = box, Stroke = boxStroke, HealthBG = healthBG, HealthFill = healthFill }
+end
+
+local function RemoveESP2D(player)
+    local data = ESP2D.Objects[player]
+    if not data then return end
+    SafeDestroy(data.Root)
+    SafeDestroy(data.HealthBG)
+    ESP2D.Objects[player] = nil
+end
+
+local function UpdateESP2D()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            if not ESP2D.Objects[player] then CreateESP2D(player) end
+            local data = ESP2D.Objects[player]
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local shouldShow = Flags["ESP/Enabled"]
+                and (Flags["ESP/BoxEnabled"] or Flags["ESP/HealthBarEnabled"])
+                and char and hum and hum.Health > 0
+
+            if shouldShow and Flags["ESP/TeamCheck"] and player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then
+                shouldShow = false
+            end
+
+            local rootPart = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+            local localRoot = GetMyRoot()
+            if shouldShow and rootPart and localRoot then
+                if (rootPart.Position - localRoot.Position).Magnitude > (Flags["ESP/MaxDistance"] or 5000) then
+                    shouldShow = false
+                end
+            end
+
+            if shouldShow then
+                local ok, cf, size = pcall(function() return char:GetBoundingBox() end)
+                if ok and cf and size then
+                    local half = size * 0.5
+                    local corners = {
+                        Vector3.new(-half.X,-half.Y,-half.Z), Vector3.new(-half.X,-half.Y,half.Z),
+                        Vector3.new(-half.X,half.Y,-half.Z),  Vector3.new(-half.X,half.Y,half.Z),
+                        Vector3.new(half.X,-half.Y,-half.Z),  Vector3.new(half.X,-half.Y,half.Z),
+                        Vector3.new(half.X,half.Y,-half.Z),   Vector3.new(half.X,half.Y,half.Z),
+                    }
+                    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+                    local valid = false
+                    for _, corner in ipairs(corners) do
+                        local v = cam:WorldToViewportPoint(cf:PointToWorldSpace(corner))
+                        if v.Z > 0 then
+                            valid = true
+                            minX, minY = math.min(minX, v.X), math.min(minY, v.Y)
+                            maxX, maxY = math.max(maxX, v.X), math.max(maxY, v.Y)
+                        end
+                    end
+                    if valid and maxX > minX and maxY > minY then
+                        minX, minY = math.floor(minX), math.floor(minY)
+                        maxX, maxY = math.floor(maxX), math.floor(maxY)
+                        data.Root.Position = UDim2.fromOffset(minX, minY)
+                        data.Root.Size = UDim2.fromOffset(math.max(2, maxX - minX), math.max(2, maxY - minY))
+                        data.Root.Visible = true
+                        data.Box.Visible = Flags["ESP/BoxEnabled"]
+
+                        local color = ROLE_COLORS.Neutral
+                        if Flags["ESP/ColorByRole"] then
+                            color = ROLE_COLORS[DetectRole(player)] or ROLE_COLORS.Unknown
+                        end
+                        data.Stroke.Color = color
+
+                        local health, maxHealth = GetHealth(player)
+                        local pct = math.clamp(health / math.max(maxHealth, 1), 0, 1)
+                        local hpColor = GetHealthColor(health, maxHealth)
+                        data.HealthBG.Visible = Flags["ESP/HealthBarEnabled"]
+                        data.HealthFill.BackgroundColor3 = hpColor
+
+                        if Flags["ESP/HealthBarVertical"] then
+                            data.HealthBG.Position = UDim2.fromOffset(minX - 7, minY)
+                            data.HealthBG.Size = UDim2.fromOffset(4, math.max(2, maxY - minY))
+                            data.HealthFill.AnchorPoint = Vector2.new(0, 1)
+                            data.HealthFill.Position = UDim2.new(0, 0, 1, 0)
+                            data.HealthFill.Size = UDim2.new(1, 0, pct, 0)
+                        else
+                            data.HealthBG.Position = UDim2.fromOffset(minX, maxY + 4)
+                            data.HealthBG.Size = UDim2.fromOffset(math.max(2, maxX - minX), 4)
+                            data.HealthFill.AnchorPoint = Vector2.new(0, 0)
+                            data.HealthFill.Position = UDim2.fromOffset(0, 0)
+                            data.HealthFill.Size = UDim2.new(pct, 0, 1, 0)
+                        end
+                    else
+                        data.Root.Visible = false
+                        data.HealthBG.Visible = false
+                    end
+                else
+                    data.Root.Visible = false
+                    data.HealthBG.Visible = false
+                end
+            else
+                data.Root.Visible = false
+                data.HealthBG.Visible = false
+            end
+        end
+    end
+    for player in pairs(ESP2D.Objects) do
+        if not player.Parent then RemoveESP2D(player) end
+    end
+end
+
+-- ============================================================================
+--  NOCLIP SYSTEM
+-- ============================================================================
+local Noclip = {
+    Broken = {},
+    BrokenCount = 0,
+    OverlapParams = OverlapParams.new(),
+    RaycastParams = RaycastParams.new(),
+    ScratchIgnore = {},
+}
+
+Noclip.OverlapParams.FilterType = Enum.RaycastFilterType.Exclude
+Noclip.OverlapParams.MaxParts = 0
+Noclip.RaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+Noclip.RaycastParams.IgnoreWater = true
+
+local _feetPartsBuffer = {}
+
+local function GetPartsUnderFeet(char)
+    table.clear(_feetPartsBuffer)
+    if not char then return _feetPartsBuffer end
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    if not root then return _feetPartsBuffer end
+
+    local ignore = Noclip.ScratchIgnore
+    table.clear(ignore)
+    ignore[1] = char
+    Noclip.RaycastParams.FilterDescendantsInstances = ignore
+
+    local basePos = root.Position - Vector3.new(0, 2.5, 0)
+    local direction = Vector3.new(0, -12, 0)
+    local rootCF = root.CFrame
+
+    local relOffsets = {
+        Vector3.new(0, 0, 0),
+        Vector3.new(-1.2, 0, -1.2), Vector3.new(1.2, 0, -1.2),
+        Vector3.new(-1.2, 0, 1.2),  Vector3.new(1.2, 0, 1.2),
+    }
+
+    for _, relOff in ipairs(relOffsets) do
+        local origin = basePos + rootCF:VectorToWorldSpace(relOff)
+        local ok, result = pcall(function()
+            return Workspace:Raycast(origin, direction, Noclip.RaycastParams)
+        end)
+        if ok and result and result.Instance then
+            _feetPartsBuffer[result.Instance] = true
+        end
+    end
+
+    return _feetPartsBuffer
+end
+
+local function ShouldBreak(part, feetParts)
+    if not part or not part:IsA("BasePart") then return false end
+    if part:IsA("Terrain") or not part.Parent then return false end
+
+    local myChar = LocalPlayer.Character
+    if myChar and part:IsDescendantOf(myChar) then return false end
+
+    local model = part:FindFirstAncestorOfClass("Model")
+    if model and Players:GetPlayerFromCharacter(model) then return false end
+    if part:IsA("SpawnLocation") then return false end
+    if feetParts and feetParts[part] then return false end
+
+    local name = string.lower(part.Name)
+    if name == "baseplate" or name == "ground" or name == "floor"
+    or name == "terrain" or name == "base" then
+        return false
+    end
+
+    if part.Size.X > 400 and part.Size.Z > 400 then return false end
+
+    if part.Anchored then
+        if not Flags["Noclip/IncludeAnchored"] then return false end
+    else
+        if not Flags["Noclip/IncludeUnanchored"] then return false end
+    end
+
+    return true
+end
+
+local function BreakPart(part)
+    if Noclip.Broken[part] then
+        if part.CanCollide then
+            pcall(function() part.CanCollide = false end)
+        end
+        return
+    end
+    Noclip.Broken[part] = { cc = part.CanCollide }
+    Noclip.BrokenCount = Noclip.BrokenCount + 1
+    pcall(function() part.CanCollide = false end)
+end
+
+local function RestorePart(part)
+    local data = Noclip.Broken[part]
+    if not data then return end
+    pcall(function()
+        if part and part.Parent and type(data) == "table" then
+            part.CanCollide = data.cc
+        end
+    end)
+    Noclip.Broken[part] = nil
+    Noclip.BrokenCount = math.max(0, Noclip.BrokenCount - 1)
+end
+
+local function RestoreAll()
+    for part, data in pairs(Noclip.Broken) do
+        pcall(function()
+            if part and part.Parent and type(data) == "table" then
+                part.CanCollide = data.cc
+            end
+        end)
+    end
+    Noclip.Broken = {}
+    Noclip.BrokenCount = 0
+end
+
+local function ScanAndBreak()
+    local char = LocalPlayer.Character
+    local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+    if not root then return end
+
+    local radius = Flags["Noclip/Radius"] or 300
+    local feetParts = GetPartsUnderFeet(char)
+
+    local ignore = Noclip.ScratchIgnore
+    table.clear(ignore)
+    ignore[1] = char
+    Noclip.OverlapParams.FilterDescendantsInstances = ignore
+
+    local ok, parts = pcall(function()
+        return Workspace:GetPartBoundsInRadius(root.Position, radius, Noclip.OverlapParams)
+    end)
+    if not ok or not parts then return end
+
+    for _, part in ipairs(parts) do
+        if ShouldBreak(part, feetParts) then
+            BreakPart(part)
+        end
+    end
+end
+
+local function EnforceNoclip()
+    if next(Noclip.Broken) == nil then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    local feetParts = GetPartsUnderFeet(char)
+    local toRemove, toRestore = nil, nil
+
+    for part, _ in pairs(Noclip.Broken) do
+        if not part or not part.Parent then
+            toRemove = toRemove or {}
+            toRemove[#toRemove + 1] = part
+        elseif feetParts[part] then
+            toRestore = toRestore or {}
+            toRestore[#toRestore + 1] = part
+        elseif part.CanCollide then
+            pcall(function() part.CanCollide = false end)
+        end
+    end
+
+    if toRemove then
+        for _, part in ipairs(toRemove) do
+            if Noclip.Broken[part] then
+                Noclip.Broken[part] = nil
+                Noclip.BrokenCount = math.max(0, Noclip.BrokenCount - 1)
+            end
+        end
+    end
+    if toRestore then
+        for _, part in ipairs(toRestore) do
+            RestorePart(part)
+        end
+    end
+end
+
+-- ============================================================================
+--  HITBOX EXPANDER
+-- ============================================================================
+local HitboxState = { Original = {} }
+
+local function HitboxRemember(part)
+    if not HitboxState.Original[part] then
+        HitboxState.Original[part] = { Size = part.Size, Transparency = part.Transparency }
+    end
+end
+
+local function HitboxRestoreCharacter(char)
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        local original = HitboxState.Original[part]
+        if part:IsA("BasePart") and original then
+            pcall(function() part.Size = original.Size; part.Transparency = original.Transparency end)
+            HitboxState.Original[part] = nil
+        end
+    end
+    local viz = char:FindFirstChild("RLUAHubHitboxViz")
+    if viz then viz:Destroy() end
+end
+
+local function HitboxApplyCharacter(char)
+    if not Flags["Hitbox/Enabled"] or not char then return end
+    local player = Players:GetPlayerFromCharacter(char)
+    if not player or (player == LocalPlayer and not Flags["Hitbox/IncludeSelf"]) then return end
+
+    local parts = {}
+    if Flags["Hitbox/AllParts"] then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                table.insert(parts, part)
+            end
+        end
+    end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if hrp then table.insert(parts, hrp) end
+
+    for _, part in ipairs(parts) do
+        HitboxRemember(part)
+        pcall(function()
+            part.Size = Vector3.new(Flags["Hitbox/Size"], Flags["Hitbox/Size"], Flags["Hitbox/Size"])
+            part.Transparency = Flags["Hitbox/Transparency"]
+        end)
+    end
+
+    local viz = char:FindFirstChild("RLUAHubHitboxViz")
+    if Flags["Hitbox/Visualizer"] then
+        if not viz then
+            viz = Instance.new("Highlight")
+            viz.Name = "RLUAHubHitboxViz"
+            viz.FillColor = ACCENT_COLOR
+            viz.FillTransparency = 0.55
+            viz.OutlineColor = ACCENT_COLOR
+            viz.OutlineTransparency = 0.05
+            viz.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            viz.Adornee = char
+            viz.Parent = char
+        end
+    elseif viz then
+        viz:Destroy()
+    end
+end
+
+local function HitboxRestoreAll()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player.Character then HitboxRestoreCharacter(player.Character) end
+    end
+    for part, original in pairs(HitboxState.Original) do
+        if part and part.Parent then
+            pcall(function() part.Size = original.Size; part.Transparency = original.Transparency end)
+        end
+    end
+    table.clear(HitboxState.Original)
+end
+
+local function HitboxRefreshAll()
+    HitboxRestoreAll()
+    if Flags["Hitbox/Enabled"] then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player.Character then HitboxApplyCharacter(player.Character) end
+        end
+    end
+end
+
+local function HitboxSetEnabled(enabled)
+    Flags["Hitbox/Enabled"] = enabled
+    if enabled then
+        HitboxRefreshAll()
+        Notify("Hitbox", "Hitbox expander enabled.")
+    else
+        HitboxRestoreAll()
+        Notify("Hitbox", "Original hitboxes restored.")
+    end
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+    player.CharacterAdded:Connect(function(char)
+        task.wait(0.35)
+        if Flags["Hitbox/Enabled"] then HitboxApplyCharacter(char) end
+    end)
+end
+Players.PlayerAdded:Connect(function(player)
+    player.CharacterAdded:Connect(function(char)
+        task.wait(0.35)
+        if Flags["Hitbox/Enabled"] then HitboxApplyCharacter(char) end
+    end)
+end)
+
+-- ============================================================================
+--  TELEPORT & AUTO-GIVE
+-- ============================================================================
+local TELEPORT_PRESETS = {
+    { name = "Entrance Tower",         pos = Vector3.new(510,  122, 2325) },
+    { name = "Police Car Spawn",       pos = Vector3.new(595,  98,  2497) },
+    { name = "Police Armory",          pos = Vector3.new(816,  99,  2237) },
+    { name = "Rooftop (Escape)",       pos = Vector3.new(946,  135, 2201) },
+    { name = "Yard Tower",             pos = Vector3.new(822,  125, 2587) },
+    { name = "Hammer",                 pos = Vector3.new(806,  98,  2525) },
+    { name = "Knife",                  pos = Vector3.new(707,  97,  2508) },
+    { name = "Criminal Armory",        pos = Vector3.new(-936, 94,  2043) },
+    { name = "Criminal Car Spawn",     pos = Vector3.new(-912, 95,  2160) },
+    { name = "Criminal Tower Rooftop", pos = Vector3.new(-371, 114, 1992) },
+}
+
+local function TeleportToPosition(pos)
+    if typeof(pos) ~= "Vector3" then
+        Notify("Teleport", "Invalid position.")
+        return false
+    end
+    local root = GetMyRoot()
+    if not root then
+        Notify("Teleport", "Character not found.")
+        return false
+    end
+    pcall(function()
+        root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end)
+    Notify("Teleport", string.format("Teleported to (%.0f, %.0f, %.0f)", pos.X, pos.Y, pos.Z))
+    return true
+end
+
+local AutoGive = { Running = false }
+local MP5_ORIGIN_POS       = Vector3.new(813.698, 97.850, 2229.396)
+local REMINGTON_ORIGIN_POS = Vector3.new(820.298, 97.850, 2229.396)
+local MATCH_TOLERANCE      = 5
+local TP_HEIGHT_OFFSET     = 6
+local TP_DWELL_TIME        = 0.8
+
+local function FindTouchGiverByPos(targetPos)
+    for _, obj in ipairs(Workspace:GetChildren()) do
+        if obj.Name == "TouchGiver" and obj:IsA("Model") then
+            local ok, pos = pcall(function()
+                local primary = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+                return primary and primary.Position
+            end)
+            if ok and pos and (pos - targetPos).Magnitude < MATCH_TOLERANCE then
+                return obj, pos
+            end
+        end
+    end
+    return nil
+end
+
+local function TeleportToTouchGiver(touchPos, myRoot, homeCFrame)
+    if not myRoot or not touchPos then return end
+    pcall(function()
+        myRoot.CFrame = CFrame.new(touchPos + Vector3.new(0, TP_HEIGHT_OFFSET, 0))
+    end)
+    task.wait(TP_DWELL_TIME)
+    pcall(function()
+        myRoot.CFrame = homeCFrame
+    end)
+    task.wait(0.1)
+end
+
+local function SpawnTouchGiversInFront(force)
+    if not force and not Flags["AutoGive/Enabled"] then return end
+    if AutoGive.Running then return end
+    AutoGive.Running = true
+
+    task.wait(1.2)
+    local myRoot = GetMyRoot()
+    if not myRoot then
+        AutoGive.Running = false
+        return
+    end
+
+    local homeCFrame = myRoot.CFrame
+    local _, mp5Pos = FindTouchGiverByPos(MP5_ORIGIN_POS)
+    local _, remPos = FindTouchGiverByPos(REMINGTON_ORIGIN_POS)
+
+    if not mp5Pos and not remPos then
+        AutoGive.Running = false
+        return
+    end
+
+    if remPos then
+        TeleportToTouchGiver(remPos, myRoot, homeCFrame)
+        myRoot = GetMyRoot()
+        if myRoot then homeCFrame = myRoot.CFrame end
+    end
+
+    if mp5Pos then
+        TeleportToTouchGiver(mp5Pos, myRoot, homeCFrame)
+    end
+
+    local finalRoot = GetMyRoot()
+    if finalRoot then
+        pcall(function() finalRoot.CFrame = homeCFrame end)
+    end
+    AutoGive.Running = false
+end
+
+-- ============================================================================
+--  ARREST SYSTEM
+-- ============================================================================
+local ArrestState = {
+    Running = false,
+    ChaserConn = nil,
+    EndTime = 0,
+    HomeCFrame = nil,
+    TargetRoot = nil,
+}
+
+local function GetCriminalsList()
+    local out = {}
+    local myRoot = GetMyRoot()
+    for _, p in ipairs(GetPlayersCache()) do
+        if p ~= LocalPlayer and p.Parent and DetectRole(p) == "Criminal" then
+            local char, root = GetCharacter(p)
+            if char and root then
+                local dist = myRoot and (root.Position - myRoot.Position).Magnitude or 0
+                table.insert(out, { player = p, dist = dist })
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
+end
+
+local function EquipToolByName(toolName)
+    local char = LocalPlayer.Character
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if not char or not backpack then return false end
+
+    local equipped = char:FindFirstChildOfClass("Tool")
+    if equipped and equipped.Name == toolName then return true end
+
+    local tool = backpack:FindFirstChild(toolName)
+    if not tool or not tool:IsA("Tool") then return false end
+
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+
+    pcall(function() hum:EquipTool(tool) end)
+    return true
+end
+
+local function GetBehindCFrame(targetRoot)
+    if not targetRoot or not targetRoot.Parent then return nil end
+    local dist = Flags["Arrest/StickDistance"] or 2.2
+    local height = Flags["Arrest/StickHeight"] or 0.0
+    return targetRoot.CFrame * CFrame.new(0, height, dist)
+end
+
+local function StopChaser(restoreCFrame)
+    if ArrestState.ChaserConn then
+        pcall(function() ArrestState.ChaserConn:Disconnect() end)
+        ArrestState.ChaserConn = nil
+    end
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then
+        pcall(function() hum.AutoRotate = true end)
+    end
+
+    local myRoot = GetMyRoot()
+    if myRoot and restoreCFrame and Flags["Arrest/RestorePosition"] then
+        pcall(function() myRoot.CFrame = restoreCFrame end)
+    end
+
+    ArrestState.TargetRoot = nil
+    ArrestState.HomeCFrame = nil
+    ArrestState.EndTime = 0
+end
+
+local function StartChaser(targetRoot)
+    local char = LocalPlayer.Character
+    local myRoot = GetMyRoot()
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not myRoot or not hum then return nil end
+
+    pcall(function() hum.AutoRotate = false end)
+
+    return RunService.RenderStepped:Connect(function()
+        local myR = GetMyRoot()
+        if not myR then return end
+        local behind = GetBehindCFrame(targetRoot)
+        if behind then
+            pcall(function()
+                myR.CFrame = behind
+                myR.AssemblyLinearVelocity = Vector3.zero
+            end)
+        end
+    end)
+end
+
+local function ArrestPlayer(targetPlayer)
+    if not targetPlayer or not targetPlayer.Parent or ArrestState.Running then return false end
+    ArrestState.Running = true
+
+    local myRoot = GetMyRoot()
+    if not myRoot then
+        ArrestState.Running = false
+        return false
+    end
+
+    local homeCFrame = myRoot.CFrame
+    local toolName = Flags["Arrest/ToolName"] or "Handcuffs"
+    if not EquipToolByName(toolName) then
+        Notify("Arrest", "Could not equip " .. toolName .. ". Ensure you are a Guard with Handcuffs.")
+        ArrestState.Running = false
+        return false
+    end
+
+    task.wait(0.2)
+
+    local targetChar, targetRoot = GetCharacter(targetPlayer)
+    if not targetChar or not targetRoot then
+        Notify("Arrest", "Target character not found.")
+        if Flags["Arrest/RestorePosition"] then
+            pcall(function() myRoot.CFrame = homeCFrame end)
+        end
+        ArrestState.Running = false
+        return false
+    end
+
+    local behind = GetBehindCFrame(targetRoot)
+    if behind then
+        pcall(function() myRoot.CFrame = behind end)
+        task.wait(0.1)
+    end
+
+    ArrestState.TargetRoot = targetRoot
+    ArrestState.HomeCFrame = homeCFrame
+    ArrestState.EndTime = tick() + (Flags["Arrest/StickDuration"] or 5.0)
+    ArrestState.ChaserConn = StartChaser(targetRoot)
+
+    task.spawn(function()
+        while ArrestState.Running do
+            task.wait(0.1)
+            if tick() >= ArrestState.EndTime then
+                if ArrestState.Running then
+                    ArrestState.Running = false
+                    StopChaser(homeCFrame)
+                    Notify("Arrest", "Stick ended.")
+                end
+                break
+            end
+        end
+    end)
+
+    Notify("Arrest", string.format("Sticking to %s for %.1fs. Click to arrest!", targetPlayer.Name, Flags["Arrest/StickDuration"] or 5.0))
+    return true
+end
+
+local function StopArrestStick()
+    if not ArrestState.Running then return end
+    ArrestState.Running = false
+    StopChaser(ArrestState.HomeCFrame)
+    Notify("Arrest", "Stopped sticking.")
+end
+
+-- ============================================================================
+--  WINDUI TABS & CONTROLS
+-- ============================================================================
+local Controls = {}
+
+-- 1. AIM TAB
+local AimTab = Window:Tab({ Title = "Aim", Icon = "crosshair" })
+
+AimTab:Section({ Title = "Aim Assist" })
+Controls.AimLock = AimTab:Toggle({
+    Title = "Enable Aimlock",
+    Value = Flags["Aim/AimLock"],
+    Callback = function(state)
+        Flags["Aim/AimLock"] = state
+        Notify("Aim", state and "Aimlock enabled." or "Aimlock disabled.")
+        if not state then ClearAimLockState(true) end
+    end
+})
+AimTab:Toggle({
+    Title = "Ignore Teammates",
+    Value = Flags["Aim/TeamCheck"],
+    Callback = function(state) Flags["Aim/TeamCheck"] = state end
+})
+AimTab:Toggle({
+    Title = "Visibility Check (Raycast)",
+    Value = Flags["Aim/VisibilityCheck"],
+    Callback = function(state) Flags["Aim/VisibilityCheck"] = state end
+})
+AimTab:Slider({
+    Title = "Attraction Strength (%)",
+    Step = 5,
+    Value = { Min = 0, Max = 500, Default = Flags["Aim/AttractionStrength"] },
+    Callback = function(v) Flags["Aim/AttractionStrength"] = v end
+})
+AimTab:Slider({
+    Title = "FOV Radius (px)",
+    Step = 5,
+    Value = { Min = 10, Max = 500, Default = Flags["Aim/FOV/Radius"] },
+    Callback = function(v) Flags["Aim/FOV/Radius"] = v end
+})
+AimTab:Toggle({
+    Title = "Show FOV Circle",
+    Value = Flags["Aim/FOV/ShowCircle"],
+    Callback = function(state) Flags["Aim/FOV/ShowCircle"] = state end
+})
+
+AimTab:Section({ Title = "Dampening" })
+AimTab:Toggle({
+    Title = "Enable Dampening",
+    Value = Flags["Aim/Dampening"],
+    Callback = function(state) Flags["Aim/Dampening"] = state end
+})
+AimTab:Slider({
+    Title = "Dampening Threshold (px)",
+    Step = 1,
+    Value = { Min = 0, Max = 200, Default = Flags["Aim/Dampening/Threshold"] },
+    Callback = function(v) Flags["Aim/Dampening/Threshold"] = v end
+})
+AimTab:Slider({
+    Title = "Dampening Min Strength (%)",
+    Step = 1,
+    Value = { Min = 0, Max = 100, Default = Flags["Aim/Dampening/Strength"] },
+    Callback = function(v) Flags["Aim/Dampening/Strength"] = v end
+})
+
+AimTab:Section({ Title = "Target Body Parts" })
+AimTab:Dropdown({
+    Title = "Target Zones",
+    Values = { "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" },
+    Value = { "Head" },
+    Multi = true,
+    AllowNone = true,
+    Callback = function(selectedList)
+        for k in pairs(Flags["Aim/TargetGroups"]) do
+            Flags["Aim/TargetGroups"][k] = false
+        end
+        if type(selectedList) == "table" then
+            for _, part in ipairs(selectedList) do
+                if Flags["Aim/TargetGroups"][part] ~= nil then
+                    Flags["Aim/TargetGroups"][part] = true
+                end
+            end
+        end
+    end
+})
+
+-- 2. ESP TAB
+local ESPTab = Window:Tab({ Title = "ESP", Icon = "eye" })
+
+ESPTab:Section({ Title = "General ESP" })
+Controls.ESPEnabled = ESPTab:Toggle({
+    Title = "Enable ESP",
+    Value = Flags["ESP/Enabled"],
+    Callback = function(state)
+        Flags["ESP/Enabled"] = state
+        Notify("ESP", state and "ESP enabled." or "ESP disabled.")
+        if not state then
+            for _, data in pairs(ESP.Objects) do
+                SafeSet(data.Nametag, "Enabled", false)
+                if data.Highlight then SafeSet(data.Highlight, "Enabled", false) end
+            end
+        end
+    end
+})
+ESPTab:Toggle({
+    Title = "Show Username",
+    Value = Flags["ESP/ShowUsername"],
+    Callback = function(state) Flags["ESP/ShowUsername"] = state end
+})
+ESPTab:Toggle({
+    Title = "Color By Role",
+    Value = Flags["ESP/ColorByRole"],
+    Callback = function(state) Flags["ESP/ColorByRole"] = state end
+})
+ESPTab:Toggle({
+    Title = "Hide Teammates",
+    Value = Flags["ESP/TeamCheck"],
+    Callback = function(state) Flags["ESP/TeamCheck"] = state end
+})
+ESPTab:Slider({
+    Title = "Max Distance (studs)",
+    Step = 50,
+    Value = { Min = 50, Max = 10000, Default = Flags["ESP/MaxDistance"] },
+    Callback = function(v) Flags["ESP/MaxDistance"] = v end
+})
+
+ESPTab:Section({ Title = "Player Info & 2D Box" })
+ESPTab:Toggle({
+    Title = "Show Health Text",
+    Value = Flags["ESP/HealthIndicator"],
+    Callback = function(state) Flags["ESP/HealthIndicator"] = state end
+})
+ESPTab:Toggle({
+    Title = "Show Distance",
+    Value = Flags["ESP/ShowDistance"],
+    Callback = function(state) Flags["ESP/ShowDistance"] = state end
+})
+ESPTab:Toggle({
+    Title = "Show Equipped Tool",
+    Value = Flags["ESP/ShowEquipped"],
+    Callback = function(state) Flags["ESP/ShowEquipped"] = state end
+})
+ESPTab:Toggle({
+    Title = "Enable 2D Box ESP",
+    Value = Flags["ESP/BoxEnabled"],
+    Callback = function(state) Flags["ESP/BoxEnabled"] = state end
+})
+ESPTab:Toggle({
+    Title = "Enable 2D Health Bar",
+    Value = Flags["ESP/HealthBarEnabled"],
+    Callback = function(state) Flags["ESP/HealthBarEnabled"] = state end
+})
+ESPTab:Toggle({
+    Title = "Vertical Health Bar (Left Edge)",
+    Value = Flags["ESP/HealthBarVertical"],
+    Callback = function(state) Flags["ESP/HealthBarVertical"] = state end
+})
+
+ESPTab:Section({ Title = "Chams / Highlight" })
+ESPTab:Toggle({
+    Title = "Enable Highlight",
+    Value = Flags["ESP/HighlightEnabled"],
+    Callback = function(state)
+        Flags["ESP/HighlightEnabled"] = state
+        for _, data in pairs(ESP.Objects) do
+            if data.Highlight then SafeSet(data.Highlight, "Enabled", state) end
+        end
+    end
+})
+ESPTab:Slider({
+    Title = "Fill Transparency",
+    Step = 0.05,
+    Value = { Min = 0, Max = 1, Default = Flags["ESP/HighlightFillAlpha"] },
+    Callback = function(val)
+        Flags["ESP/HighlightFillAlpha"] = val
+        for _, data in pairs(ESP.Objects) do
+            if data.Highlight then SafeSet(data.Highlight, "FillTransparency", val) end
+        end
+    end
+})
+ESPTab:Slider({
+    Title = "Outline Transparency",
+    Step = 0.05,
+    Value = { Min = 0, Max = 1, Default = Flags["ESP/HighlightOutlineAlpha"] },
+    Callback = function(val)
+        Flags["ESP/HighlightOutlineAlpha"] = val
+        for _, data in pairs(ESP.Objects) do
+            if data.Highlight then SafeSet(data.Highlight, "OutlineTransparency", val) end
+        end
+    end
+})
+
+-- 3. HUMANOID TAB
+local HumanoidTab = Window:Tab({ Title = "Humanoid", Icon = "user" })
+
+HumanoidTab:Section({ Title = "Movement & Stats" })
+HumanoidTab:Slider({
+    Title = "Walk Speed",
+    Step = 1,
+    Value = { Min = 0, Max = 500, Default = 16 },
+    Callback = function(v)
+        Flags["Humanoid/WalkSpeed"] = v
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum.WalkSpeed = v end) end
+    end
+})
+HumanoidTab:Toggle({
+    Title = "Lock Walk Speed",
+    Value = false,
+    Callback = function(s) Flags["Humanoid/WalkSpeed/Locked"] = s end
+})
+
+HumanoidTab:Slider({
+    Title = "Jump Power",
+    Step = 1,
+    Value = { Min = 0, Max = 500, Default = 50 },
+    Callback = function(v)
+        Flags["Humanoid/JumpPower"] = v
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum.JumpPower = v end) end
+    end
+})
+HumanoidTab:Toggle({
+    Title = "Lock Jump Power",
+    Value = false,
+    Callback = function(s) Flags["Humanoid/JumpPower/Locked"] = s end
+})
+
+HumanoidTab:Slider({
+    Title = "Jump Height",
+    Step = 0.5,
+    Value = { Min = 0, Max = 500, Default = 7.2 },
+    Callback = function(v)
+        Flags["Humanoid/JumpHeight"] = v
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum.JumpHeight = v end) end
+    end
+})
+HumanoidTab:Toggle({
+    Title = "Lock Jump Height",
+    Value = false,
+    Callback = function(s) Flags["Humanoid/JumpHeight/Locked"] = s end
+})
+
+HumanoidTab:Slider({
+    Title = "Hip Height",
+    Step = 0.5,
+    Value = { Min = 0, Max = 100, Default = 2 },
+    Callback = function(v)
+        Flags["Humanoid/HipHeight"] = v
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum.HipHeight = v end) end
+    end
+})
+HumanoidTab:Toggle({
+    Title = "Lock Hip Height",
+    Value = false,
+    Callback = function(s) Flags["Humanoid/HipHeight/Locked"] = s end
+})
+
+HumanoidTab:Slider({
+    Title = "Max Health",
+    Step = 5,
+    Value = { Min = 1, Max = 2000, Default = 100 },
+    Callback = function(v)
+        Flags["Humanoid/MaxHealth"] = v
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum.MaxHealth = v end) end
+    end
+})
+HumanoidTab:Toggle({
+    Title = "Lock Max Health",
+    Value = false,
+    Callback = function(s) Flags["Humanoid/MaxHealth/Locked"] = s end
+})
+
+-- 4. NOCLIP TAB
+local NoclipTab = Window:Tab({ Title = "Noclip", Icon = "ghost" })
+
+NoclipTab:Section({ Title = "Wall Phase" })
+Controls.NoclipEnabled = NoclipTab:Toggle({
+    Title = "Enable Noclip",
+    Value = Flags["Noclip/Enabled"],
+    Callback = function(state)
+        Flags["Noclip/Enabled"] = state
+        if state then
+            Notify("Noclip", "Scanning nearby walls...")
+            task.spawn(function()
+                ScanAndBreak()
+                Notify("Noclip", "Done. Broken parts: " .. tostring(Noclip.BrokenCount))
+            end)
+        else
+            RestoreAll()
+            Notify("Noclip", "Noclip disabled - walls restored.")
+        end
+    end
+})
+NoclipTab:Slider({
+    Title = "Scan Radius (studs)",
+    Step = 25,
+    Value = { Min = 50, Max = 2000, Default = Flags["Noclip/Radius"] },
+    Callback = function(v) Flags["Noclip/Radius"] = v end
+})
+NoclipTab:Toggle({
+    Title = "Include Anchored (Walls)",
+    Value = Flags["Noclip/IncludeAnchored"],
+    Callback = function(s) Flags["Noclip/IncludeAnchored"] = s end
+})
+NoclipTab:Toggle({
+    Title = "Include Unanchored (Objects)",
+    Value = Flags["Noclip/IncludeUnanchored"],
+    Callback = function(s) Flags["Noclip/IncludeUnanchored"] = s end
+})
+NoclipTab:Button({
+    Title = "Force Rescan Now",
+    Callback = function()
+        if Flags["Noclip/Enabled"] then
+            task.spawn(function()
+                ScanAndBreak()
+                Notify("Noclip", "Rescan done. Broken: " .. tostring(Noclip.BrokenCount))
+            end)
+        else
+            Notify("Noclip", "Enable Noclip first.")
+        end
+    end
+})
+NoclipTab:Button({
+    Title = "Restore All Parts",
+    Callback = function()
+        RestoreAll()
+        Notify("Noclip", "All parts restored.")
+    end
+})
+
+-- 5. HITBOX TAB
+local HitboxTab = Window:Tab({ Title = "Hitbox", Icon = "box" })
+
+HitboxTab:Section({ Title = "Hitbox Expander" })
+Controls.HitboxEnabled = HitboxTab:Toggle({
+    Title = "Enable Hitbox Expander",
+    Value = Flags["Hitbox/Enabled"],
+    Callback = function(state) HitboxSetEnabled(state) end
+})
+HitboxTab:Slider({
+    Title = "Hitbox Size (studs)",
+    Step = 1,
+    Value = { Min = 1, Max = 200, Default = Flags["Hitbox/Size"] },
+    Callback = function(v)
+        Flags["Hitbox/Size"] = v
+        if Flags["Hitbox/Enabled"] then HitboxRefreshAll() end
+    end
+})
+HitboxTab:Slider({
+    Title = "Transparency",
+    Step = 0.05,
+    Value = { Min = 0, Max = 1, Default = Flags["Hitbox/Transparency"] },
+    Callback = function(v)
+        Flags["Hitbox/Transparency"] = v
+        if Flags["Hitbox/Enabled"] then HitboxRefreshAll() end
+    end
+})
+HitboxTab:Toggle({
+    Title = "Expand All Body Parts",
+    Value = Flags["Hitbox/AllParts"],
+    Callback = function(s)
+        Flags["Hitbox/AllParts"] = s
+        if Flags["Hitbox/Enabled"] then HitboxRefreshAll() end
+    end
+})
+HitboxTab:Toggle({
+    Title = "Include Local Character",
+    Value = Flags["Hitbox/IncludeSelf"],
+    Callback = function(s)
+        Flags["Hitbox/IncludeSelf"] = s
+        if Flags["Hitbox/Enabled"] then HitboxRefreshAll() end
+    end
+})
+HitboxTab:Toggle({
+    Title = "Show Hitbox Visualizer",
+    Value = Flags["Hitbox/Visualizer"],
+    Callback = function(s)
+        Flags["Hitbox/Visualizer"] = s
+        if Flags["Hitbox/Enabled"] then HitboxRefreshAll() end
+    end
+})
+HitboxTab:Button({
+    Title = "Reapply Settings",
+    Callback = function() HitboxRefreshAll() end
+})
+HitboxTab:Button({
+    Title = "Restore Original Hitboxes",
+    Callback = function() HitboxSetEnabled(false) end
+})
+
+-- 6. TELEPORT TAB
+local TeleportTab = Window:Tab({ Title = "Teleport", Icon = "map-pin" })
+
+TeleportTab:Section({ Title = "Preset Locations" })
+local presetNames = {}
+local presetLookup = {}
+for _, loc in ipairs(TELEPORT_PRESETS) do
+    local label = string.format("%s (%.0f, %.0f, %.0f)", loc.name, loc.pos.X, loc.pos.Y, loc.pos.Z)
+    table.insert(presetNames, label)
+    presetLookup[label] = loc.pos
+end
+local selectedPreset = presetNames[1]
+
+TeleportTab:Dropdown({
+    Title = "Select Preset",
+    Values = presetNames,
+    Value = selectedPreset,
+    Callback = function(val) selectedPreset = val end
+})
+TeleportTab:Button({
+    Title = "Teleport to Selected Preset",
+    Callback = function()
+        if selectedPreset and presetLookup[selectedPreset] then
+            TeleportToPosition(presetLookup[selectedPreset])
+        end
+    end
+})
+
+TeleportTab:Section({ Title = "Saved Locations" })
+local saveNameText = ""
+local selectedSavedName = nil
+
+local function GetSavedNamesList()
+    local names = {}
+    for k in pairs(SavedLocations) do
+        table.insert(names, k)
+    end
+    table.sort(names)
+    if #names == 0 then
+        return { "None" }
+    end
+    return names
+end
+
+local savedDropdown = TeleportTab:Dropdown({
+    Title = "Saved Waypoints",
+    Values = GetSavedNamesList(),
+    Value = GetSavedNamesList()[1],
+    Callback = function(val) selectedSavedName = val end
+})
+
+TeleportTab:Input({
+    Title = "New Location Name",
+    Placeholder = "Enter waypoint name...",
+    Callback = function(txt) saveNameText = txt end
+})
+
+TeleportTab:Button({
+    Title = "Save Current Position",
+    Callback = function()
+        local clean = tostring(saveNameText or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if clean == "" then
+            Notify("Teleport", "Enter a waypoint name first.")
+            return
+        end
+        local root = GetMyRoot()
+        if not root then
+            Notify("Teleport", "Character not found.")
+            return
+        end
+        local pos = root.Position
+        SavedLocations[clean] = { X = pos.X, Y = pos.Y, Z = pos.Z }
+        SaveLocationsToDisk()
+        selectedSavedName = clean
+        pcall(function() savedDropdown:Refresh(GetSavedNamesList(), clean) end)
+        Notify("Teleport", "Saved waypoint: " .. clean)
+    end
+})
+
+TeleportTab:Button({
+    Title = "Teleport to Saved Waypoint",
+    Callback = function()
+        local data = selectedSavedName and SavedLocations[selectedSavedName]
+        if data then
+            TeleportToPosition(Vector3.new(data.X, data.Y, data.Z))
+        else
+            Notify("Teleport", "No valid saved waypoint selected.")
+        end
+    end
+})
+
+TeleportTab:Button({
+    Title = "Delete Selected Waypoint",
+    Callback = function()
+        if selectedSavedName and SavedLocations[selectedSavedName] then
+            local removed = selectedSavedName
+            SavedLocations[removed] = nil
+            SaveLocationsToDisk()
+            local list = GetSavedNamesList()
+            selectedSavedName = list[1]
+            pcall(function() savedDropdown:Refresh(list, list[1]) end)
+            Notify("Teleport", "Deleted: " .. removed)
+        end
+    end
+})
+
+-- 7. GO-TO PLAYERS TAB
+local GotoTab = Window:Tab({ Title = "Players", Icon = "users" })
+
+GotoTab:Section({ Title = "Teleport to Player" })
+local selectedRoleFilter = "All"
+local selectedTargetPlayerName = nil
+local playerLabelToObj = {}
+
+local function BuildFilteredPlayers()
+    table.clear(playerLabelToObj)
+    local labels = {}
+    local myRoot = GetMyRoot()
+    local myPos = myRoot and myRoot.Position or Vector3.zero
+
+    for _, p in ipairs(GetPlayersCache()) do
+        if p ~= LocalPlayer and p.Parent then
+            local char, root = GetCharacter(p)
+            if char and root then
+                local role = DetectRole(p)
+                if selectedRoleFilter == "All" or role == selectedRoleFilter then
+                    local dist = math.floor((root.Position - myPos).Magnitude)
+                    local lbl = string.format("[%s] %s (@%s) - %d studs", role, p.DisplayName or p.Name, p.Name, dist)
+                    table.insert(labels, lbl)
+                    playerLabelToObj[lbl] = p
+                end
+            end
+        end
+    end
+
+    if #labels == 0 then
+        return { "No matching players" }
+    end
+    return labels
+end
+
+local initialPlayerList = BuildFilteredPlayers()
+selectedTargetPlayerName = initialPlayerList[1]
+
+local playerDropdown = GotoTab:Dropdown({
+    Title = "Target Player",
+    Values = initialPlayerList,
+    Value = selectedTargetPlayerName,
+    Callback = function(val) selectedTargetPlayerName = val end
+})
+
+GotoTab:Dropdown({
+    Title = "Role Filter",
+    Values = { "All", "Guard", "Inmate", "Criminal", "Neutral", "Unknown" },
+    Value = "All",
+    Callback = function(role)
+        selectedRoleFilter = role
+        local list = BuildFilteredPlayers()
+        selectedTargetPlayerName = list[1]
+        pcall(function() playerDropdown:Refresh(list, list[1]) end)
+    end
+})
+
+GotoTab:Button({
+    Title = "Refresh Player List",
+    Callback = function()
+        local list = BuildFilteredPlayers()
+        selectedTargetPlayerName = list[1]
+        pcall(function() playerDropdown:Refresh(list, list[1]) end)
+    end
+})
+
+GotoTab:Button({
+    Title = "Teleport to Selected Player",
+    Callback = function()
+        local target = selectedTargetPlayerName and playerLabelToObj[selectedTargetPlayerName]
+        if target and target.Parent then
+            local _, root = GetCharacter(target)
+            if root then
+                TeleportToPosition(root.Position + Vector3.new(0, 0, 3))
+            else
+                Notify("Players", "Player has no active character.")
+            end
+        else
+            Notify("Players", "Select a valid player first.")
+        end
+    end
+})
+
+-- 8. AUTO-GIVE & ARREST TAB
+local GameTab = Window:Tab({ Title = "Prison", Icon = "shield" })
+
+GameTab:Section({ Title = "Auto-Give (MP5 + Remington)" })
+GameTab:Toggle({
+    Title = "Auto-Give on Spawn",
+    Value = Flags["AutoGive/Enabled"],
+    Callback = function(state)
+        Flags["AutoGive/Enabled"] = state
+        if state then
+            Notify("Auto-Give", "Enabled.")
+            task.spawn(function() SpawnTouchGiversInFront() end)
+        else
+            Notify("Auto-Give", "Disabled.")
+        end
+    end
+})
+GameTab:Button({
+    Title = "Visit TouchGivers Now",
+    Callback = function()
+        task.spawn(function()
+            SpawnTouchGiversInFront(true)
+            Notify("Auto-Give", "Visited TouchGivers.")
+        end)
+    end
+})
+
+GameTab:Section({ Title = "Guard Arrest Stick" })
+GameTab:Toggle({
+    Title = "Enable Arrest",
+    Value = Flags["Arrest/Enabled"],
+    Callback = function(s) Flags["Arrest/Enabled"] = s end
+})
+GameTab:Toggle({
+    Title = "Restore Position After Stick",
+    Value = Flags["Arrest/RestorePosition"],
+    Callback = function(s) Flags["Arrest/RestorePosition"] = s end
+})
+GameTab:Slider({
+    Title = "Stick Distance Behind (studs)",
+    Step = 0.5,
+    Value = { Min = 0.5, Max = 20, Default = Flags["Arrest/StickDistance"] },
+    Callback = function(v) Flags["Arrest/StickDistance"] = v end
+})
+GameTab:Slider({
+    Title = "Stick Height Offset (studs)",
+    Step = 0.5,
+    Value = { Min = -5, Max = 10, Default = Flags["Arrest/StickHeight"] },
+    Callback = function(v) Flags["Arrest/StickHeight"] = v end
+})
+GameTab:Slider({
+    Title = "Stick Duration (seconds)",
+    Step = 0.5,
+    Value = { Min = 0.5, Max = 60, Default = Flags["Arrest/StickDuration"] },
+    Callback = function(v) Flags["Arrest/StickDuration"] = v end
+})
+
+local criminalLabelToObj = {}
+local selectedCriminalLabel = nil
+
+local function BuildCriminalsDropdownList()
+    table.clear(criminalLabelToObj)
+    local labels = {}
+    for _, item in ipairs(GetCriminalsList()) do
+        local p = item.player
+        local lbl = string.format("%s (@%s) - %d studs", p.DisplayName or p.Name, p.Name, math.floor(item.dist))
+        table.insert(labels, lbl)
+        criminalLabelToObj[lbl] = p
+    end
+    if #labels == 0 then
+        return { "No criminals detected" }
+    end
+    return labels
+end
+
+local initialCrimList = BuildCriminalsDropdownList()
+selectedCriminalLabel = initialCrimList[1]
+
+local criminalDropdown = GameTab:Dropdown({
+    Title = "Target Criminal",
+    Values = initialCrimList,
+    Value = selectedCriminalLabel,
+    Callback = function(val) selectedCriminalLabel = val end
+})
+
+GameTab:Button({
+    Title = "Refresh Criminals",
+    Callback = function()
+        local list = BuildCriminalsDropdownList()
+        selectedCriminalLabel = list[1]
+        pcall(function() criminalDropdown:Refresh(list, list[1]) end)
+        Notify("Arrest", IsLocalGuard() and "Criminal list updated." or "Warning: You are not on the Guard team.")
+    end
+})
+
+GameTab:Button({
+    Title = "Stick to Selected Criminal",
+    Callback = function()
+        if not Flags["Arrest/Enabled"] then
+            Notify("Arrest", "Enable Arrest first.")
+            return
+        end
+        if not IsLocalGuard() then
+            Notify("Arrest", "You must be on the Guard team.")
+            return
+        end
+        local target = selectedCriminalLabel and criminalLabelToObj[selectedCriminalLabel]
+        if not target or not target.Parent then
+            Notify("Arrest", "Select a valid criminal first.")
+            return
+        end
+        if ArrestState.Running then StopArrestStick() end
+        task.spawn(function() ArrestPlayer(target) end)
+    end
+})
+
+GameTab:Button({
+    Title = "Stop Sticking",
+    Callback = function() StopArrestStick() end
+})
+
+-- 9. KEYBINDS TAB
+local KeybindTab = Window:Tab({ Title = "Keybinds", Icon = "keyboard" })
+
+KeybindTab:Section({ Title = "Quick Toggle Shortcuts" })
+KeybindTab:Keybind({
+    Title = "Toggle Aimlock",
+    Desc = "Default: Q",
+    Value = "Q",
+    Callback = function()
+        local nextState = not Flags["Aim/AimLock"]
+        if Controls.AimLock and Controls.AimLock.Set then
+            Controls.AimLock:Set(nextState)
+        else
+            Flags["Aim/AimLock"] = nextState
+            if not nextState then ClearAimLockState(true) end
+            Notify("Aimlock", nextState and "Enabled" or "Disabled")
+        end
+    end
+})
+KeybindTab:Keybind({
+    Title = "Toggle ESP",
+    Desc = "Default: E",
+    Value = "E",
+    Callback = function()
+        local nextState = not Flags["ESP/Enabled"]
+        if Controls.ESPEnabled and Controls.ESPEnabled.Set then
+            Controls.ESPEnabled:Set(nextState)
+        else
+            Flags["ESP/Enabled"] = nextState
+            Notify("ESP", nextState and "Enabled" or "Disabled")
+        end
+    end
+})
+KeybindTab:Keybind({
+    Title = "Toggle Noclip",
+    Desc = "Default: N",
+    Value = "N",
+    Callback = function()
+        local nextState = not Flags["Noclip/Enabled"]
+        if Controls.NoclipEnabled and Controls.NoclipEnabled.Set then
+            Controls.NoclipEnabled:Set(nextState)
+        else
+            Flags["Noclip/Enabled"] = nextState
+            if not nextState then RestoreAll() end
+            Notify("Noclip", nextState and "Enabled" or "Disabled")
+        end
+    end
+})
+KeybindTab:Keybind({
+    Title = "Toggle Hitbox Expander",
+    Desc = "Default: H",
+    Value = "H",
+    Callback = function()
+        local nextState = not Flags["Hitbox/Enabled"]
+        if Controls.HitboxEnabled and Controls.HitboxEnabled.Set then
+            Controls.HitboxEnabled:Set(nextState)
+        else
+            HitboxSetEnabled(nextState)
+        end
+    end
+})
+
+-- ============================================================================
+--  SCOPED AMBERSUNSET GRADIENT APPLIER (Only targets WindUI, never ESP/FOV)
+-- ============================================================================
+task.spawn(function()
+    task.wait(0.25)
+    local containers = { CoreGui }
+    if gethui then
+        local ok, hui = pcall(gethui)
+        if ok and hui and hui ~= CoreGui then
+            table.insert(containers, hui)
+        end
+    end
+
+    for _, container in ipairs(containers) do
+        for _, gui in ipairs(container:GetChildren()) do
+            if gui:IsA("ScreenGui") and not gui.Name:match("^RLUAHub_") then
+                for _, obj in ipairs(gui:GetDescendants()) do
+                    if obj:IsA("UIStroke") then
+                        local gradient = obj:FindFirstChildOfClass("UIGradient") or Instance.new("UIGradient", obj)
+                        gradient.Color = ColorSequence.new({
+                            ColorSequenceKeypoint.new(0, Color3.fromHex("#FFA500")),
+                            ColorSequenceKeypoint.new(0.5, Color3.fromHex("#FF8C00")),
+                            ColorSequenceKeypoint.new(1, Color3.fromHex("#FF4500")),
+                        })
+                    elseif obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+                        local gradient = obj:FindFirstChildOfClass("UIGradient") or Instance.new("UIGradient", obj)
+                        gradient.Color = ColorSequence.new({
+                            ColorSequenceKeypoint.new(0, Color3.fromHex("#FFA500")),
+                            ColorSequenceKeypoint.new(1, Color3.fromHex("#FFD700")),
+                        })
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ============================================================================
+--  PLAYER LIFECYCLE & MAIN LOOPS
+-- ============================================================================
+Players.PlayerAdded:Connect(function()
+    UpdatePlayerCache()
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    UpdatePlayerCache()
+    RemoveNametag(player)
+    RemoveESP2D(player)
+    if player.Character then HitboxRestoreCharacter(player.Character) end
+    CharCache[player] = nil
+    if AimState.LastAimTarget == player then
+        ClearAimLockState(false)
+    end
+end)
+
+UpdatePlayerCache()
+
+local function OnLocalCharacterAdded()
+    task.wait(0.5)
+    CaptureHumanoidSettings()
+    task.wait(0.3)
+    ApplySavedHumanoidSettings()
+    if Flags["AutoGive/Enabled"] then
+        task.spawn(function() SpawnTouchGiversInFront() end)
+    end
+end
+
+LocalPlayer.CharacterAdded:Connect(OnLocalCharacterAdded)
+
+if LocalPlayer.Character then
+    task.spawn(function()
+        task.wait(0.8)
+        CaptureHumanoidSettings()
+        task.wait(0.2)
+        ApplySavedHumanoidSettings()
+        if Flags["AutoGive/Enabled"] then
+            SpawnTouchGiversInFront()
+        end
+    end)
+end
+
+local lastESPUpdate = 0
+local ESP_UPDATE_INTERVAL = 0.1
+local lastNoclipScan = 0
+local NOCLIP_SCAN_INTERVAL = 0.75
+local lastNoclipEnforce = 0
+local NOCLIP_ENFORCE_INTERVAL = 0.2
+local lastCharCachePrune = 0
+local CHAR_CACHE_PRUNE_INTERVAL = 5.0
+local lastHumanoidEnforce = 0
+local HUMANOID_ENFORCE_INTERVAL = 0.1
+
+local function PruneCharCache()
+    local now = os.clock()
+    if (now - lastCharCachePrune) < CHAR_CACHE_PRUNE_INTERVAL then return end
+    lastCharCachePrune = now
+
+    local playerMap = {}
+    for i = 1, #cachedPlayersList do
+        playerMap[cachedPlayersList[i]] = true
+    end
+
+    for player, cache in pairs(CharCache) do
+        if not playerMap[player] or not player.Parent then
+            if AimState.LastAimTarget == player then ClearAimLockState(false) end
+            CharCache[player] = nil
+        elseif cache.Char and not cache.Char.Parent then
+            if AimState.LastAimTarget == player then ClearAimLockState(false) end
+            cache.Char = nil
+            cache.Root = nil
+            cache.Humanoid = nil
+            cache.Head = nil
+        end
+    end
+end
+
+RunService.Heartbeat:Connect(function()
+    local now = tick()
+
+    if now - lastESPUpdate >= ESP_UPDATE_INTERVAL then
+        lastESPUpdate = now
+        if Flags["ESP/Enabled"] then
+            RefreshESP()
+        end
+    end
+
+    if Flags["Noclip/Enabled"] then
+        if now - lastNoclipScan >= NOCLIP_SCAN_INTERVAL then
+            lastNoclipScan = now
+            ScanAndBreak()
+        end
+        if now - lastNoclipEnforce >= NOCLIP_ENFORCE_INTERVAL then
+            lastNoclipEnforce = now
+            EnforceNoclip()
+        end
+    end
+
+    if now - lastHumanoidEnforce >= HUMANOID_ENFORCE_INTERVAL then
+        lastHumanoidEnforce = now
+        ApplyHumanoidSettings()
+    end
+
+    PruneCharCache()
+end)
+
+RunService.RenderStepped:Connect(function()
+    UpdateAim()
+    UpdateESP2D()
+end)
+
+task.spawn(function()
+    while task.wait(0.5) do
+        if Flags["Hitbox/Enabled"] then
+            for _, player in ipairs(Players:GetPlayers()) do
+                local char = player.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp and math.abs(hrp.Size.X - Flags["Hitbox/Size"]) > 0.1 then
+                    HitboxApplyCharacter(char)
+                end
+            end
+        end
+    end
+end)
+
+-- ============================================================================
+--  CLEANUP
+-- ============================================================================
+function RLUAHub_Unload()
+    if ArrestState.Running then StopArrestStick() end
+    RestoreAll()
+    ClearAimLockState(true)
+
+    for p in pairs(ESP.Objects) do RemoveNametag(p) end
+    for p in pairs(ESP2D.Objects) do RemoveESP2D(p) end
+    HitboxSetEnabled(false)
+
+    SafeDestroy(ESP2D.Gui)
+    SafeDestroy(ESP.Folder)
+    SafeDestroy(FovCircleGui)
+    pcall(function() Window:Destroy() end)
+
+    table.clear(CharCache)
+    table.clear(CandidateList)
+    print("[RLUA Hub] Unloaded.")
+end
+
+_G.RLUAHub_Unload = RLUAHub_Unload
+
+Notify("RLUA Hub", "Loaded with AmberSunset theme! All modules active.", 4)
